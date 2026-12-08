@@ -77,7 +77,7 @@ device = torch.device(
 # --------------------------------------------------
 
 # Replace with your actual Hugging Face username
-MODEL_ID = "ArshadPerampalli/best_model_wav2vec2/best_model_wav2vec2"
+MODEL_ID = "ArshadPerampalli/best_model_wav2vec2"
 
 # --------------------------------------------------
 # LOAD MODEL AND FEATURE EXTRACTOR
