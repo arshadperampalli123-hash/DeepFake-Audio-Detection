@@ -1,16 +1,16 @@
 
-import os
-import tempfile
-
 import streamlit as st
-import torch
-import torchaudio
-import matplotlib.pyplot as plt
 import numpy as np
+import torch
+import soundfile as sf
+import io
+import matplotlib.pyplot as plt
 
+from scipy.signal import resample_poly, spectrogram
+from math import gcd
 from transformers import (
-    AutoModelForAudioClassification,
-    AutoFeatureExtractor
+    AutoFeatureExtractor,
+    AutoModelForAudioClassification
 )
 
 # --------------------------------------------------
@@ -24,136 +24,181 @@ st.set_page_config(
 )
 
 # --------------------------------------------------
-# CUSTOM DARK THEME
+# CUSTOM CSS
 # --------------------------------------------------
 
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background-color: #121212;
-        color: white;
-    }
+st.markdown("""
+<style>
+.stApp {
+    background-color: #101010;
+    color: white;
+}
 
-    [data-testid="stHeader"] {
-        background-color: #121212;
-    }
+.main-title {
+    font-size: 38px;
+    font-weight: bold;
+    color: white;
+}
 
-    .block-container {
-        padding: 2rem;
-    }
+.subtitle {
+    font-size: 16px;
+    color: #cccccc;
+}
 
-    .stButton > button {
-        background-color: #0a84ff;
-        color: white;
-        font-weight: bold;
-        border-radius: 8px;
-        border: none;
-    }
+.result-box {
+    padding: 20px;
+    border-radius: 12px;
+    text-align: center;
+    font-size: 24px;
+    font-weight: bold;
+}
 
-    .stButton > button:hover {
-        background-color: #0066cc;
-        color: white;
-    }
+.fake {
+    background-color: #542020;
+    color: #ff7777;
+}
 
-    h1, h2, h3, p, label {
-        color: white !important;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True
-)
+.real {
+    background-color: #174b32;
+    color: #65e69b;
+}
+</style>
+""", unsafe_allow_html=True)
+
 
 # --------------------------------------------------
-# DEVICE CONFIGURATION
+# MODEL CONFIGURATION
 # --------------------------------------------------
 
-device = torch.device(
+MODEL_ID = "ArshadPerampalli/best_model_wav2vec"
+
+DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
-# --------------------------------------------------
-# HUGGING FACE MODEL CONFIGURATION
-# --------------------------------------------------
-
-# Replace with your actual Hugging Face username
-MODEL_ID = "ArshadPerampalli/best_model_wav2vec"
 
 # --------------------------------------------------
-# LOAD MODEL AND FEATURE EXTRACTOR
+# LOAD MODEL FROM HUGGING FACE
 # --------------------------------------------------
 
 @st.cache_resource
-def load_model_and_processor():
+def load_model():
+
+    feature_extractor = AutoFeatureExtractor.from_pretrained(
+        MODEL_ID
+    )
 
     model = AutoModelForAudioClassification.from_pretrained(
         MODEL_ID
     )
 
-    processor = AutoFeatureExtractor.from_pretrained(
-        MODEL_ID
-    )
-
-    model = model.to(device)
+    model.to(DEVICE)
     model.eval()
 
-    return model, processor
+    return feature_extractor, model
 
 
 # --------------------------------------------------
-# AUDIO CLASSIFICATION FUNCTION
+# AUDIO PROCESSING
 # --------------------------------------------------
 
-def classify_audio(audio_path, model, processor):
+def process_audio(uploaded_file):
 
-    waveform, original_sr = torchaudio.load(audio_path)
+    audio_bytes = uploaded_file.getvalue()
 
-    # Convert stereo audio to mono
-    if waveform.shape[0] > 1:
-        waveform = waveform.mean(dim=0, keepdim=True)
+    # Read audio file
+    audio, sample_rate = sf.read(
+        io.BytesIO(audio_bytes),
+        dtype="float32"
+    )
 
-    # Resample audio to 16000 Hz
-    if original_sr != 16000:
+    # Convert stereo to mono
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
 
-        resampler = torchaudio.transforms.Resample(
-            orig_freq=original_sr,
-            new_freq=16000
+    # Check empty audio
+    if len(audio) == 0:
+        raise ValueError("The uploaded audio file is empty.")
+
+    if sample_rate <= 0:
+        raise ValueError("Invalid audio sample rate.")
+
+    # Resample to 16 kHz
+    if sample_rate != 16000:
+
+        common = gcd(int(sample_rate), 16000)
+
+        audio = resample_poly(
+            audio,
+            16000 // common,
+            int(sample_rate) // common
+        ).astype(np.float32)
+
+    # Match the original one-second model input
+    target_length = 16000
+
+    if len(audio) > target_length:
+        audio = audio[:target_length]
+
+    elif len(audio) < target_length:
+        audio = np.pad(
+            audio,
+            (0, target_length - len(audio))
         )
 
-        waveform = resampler(waveform)
+    return audio
 
-    waveform = waveform.squeeze(0)
 
-    # Limit audio length to 1 second
-    max_length = 16000
+# --------------------------------------------------
+# PLOT AUDIO SPECTROGRAM
+# --------------------------------------------------
 
-    if waveform.shape[0] > max_length:
+def show_spectrogram(audio):
 
-        waveform = waveform[:max_length]
+    frequencies, times, power = spectrogram(
+        audio,
+        fs=16000,
+        nperseg=512,
+        noverlap=384
+    )
 
-    else:
+    fig, ax = plt.subplots(figsize=(10, 3))
 
-        waveform = torch.nn.functional.pad(
-            waveform,
-            (0, max_length - waveform.shape[0])
-        )
+    ax.pcolormesh(
+        times,
+        frequencies,
+        10 * np.log10(power + 1e-10),
+        shading="auto"
+    )
 
-    # Prepare model input
-    inputs = processor(
-        waveform.numpy(),
+    ax.set_title("Audio Spectrogram")
+    ax.set_xlabel("Time (seconds)")
+    ax.set_ylabel("Frequency (Hz)")
+
+    plt.tight_layout()
+
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+# --------------------------------------------------
+# PREDICTION
+# --------------------------------------------------
+
+def predict_audio(audio, feature_extractor, model):
+
+    inputs = feature_extractor(
+        audio,
         sampling_rate=16000,
         return_tensors="pt",
-        padding=True,
-        truncation=True,
-        max_length=max_length
+        padding=True
     )
 
     inputs = {
-        key: value.to(device)
+        key: value.to(DEVICE)
         for key, value in inputs.items()
     }
 
-    # Model prediction
     with torch.no_grad():
 
         outputs = model(**inputs)
@@ -161,96 +206,59 @@ def classify_audio(audio_path, model, processor):
         probabilities = torch.softmax(
             outputs.logits,
             dim=-1
-        )
+        )[0]
 
-        prediction = torch.argmax(
-            probabilities,
-            dim=-1
-        ).item()
+    predicted_class = int(
+        torch.argmax(probabilities).item()
+    )
 
-        confidence = probabilities[0][prediction].item() * 100
+    confidence = float(
+        probabilities[predicted_class].item()
+    ) * 100
 
-    # Labels
-    label_map = {
+    # Label mapping based on your training setup
+    labels = {
         0: "Fake",
         1: "Real"
     }
 
-    predicted_label = label_map[prediction]
-
-    return predicted_label, confidence, waveform
-
-
-# --------------------------------------------------
-# GENERATE MEL SPECTROGRAM
-# --------------------------------------------------
-
-def generate_spectrogram(waveform):
-
-    mel_transform = torchaudio.transforms.MelSpectrogram(
-        sample_rate=16000,
-        n_fft=1024,
-        hop_length=256,
-        n_mels=128
+    prediction = labels.get(
+        predicted_class,
+        f"Class {predicted_class}"
     )
 
-    mel_spec = mel_transform(
-        waveform.unsqueeze(0)
-    )
-
-    mel_spec_db = torchaudio.transforms.AmplitudeToDB()(
-        mel_spec
-    )
-
-    fig, ax = plt.subplots(figsize=(10, 4))
-
-    ax.imshow(
-        mel_spec_db[0].cpu().numpy(),
-        cmap="viridis",
-        aspect="auto",
-        origin="lower"
-    )
-
-    ax.set_title(
-        "Mel Spectrogram",
-        color="white"
-    )
-
-    ax.set_xlabel("Time Frames", color="white")
-    ax.set_ylabel("Mel Frequency Bins", color="white")
-
-    ax.tick_params(colors="white")
-
-    fig.patch.set_facecolor("#121212")
-    ax.set_facecolor("#121212")
-
-    plt.tight_layout()
-
-    return fig
+    return prediction, confidence, probabilities.cpu().numpy()
 
 
 # --------------------------------------------------
 # MAIN APPLICATION
 # --------------------------------------------------
 
-st.title("🎧 Deep Fake Audio Detection")
-
-st.write(
-    "Upload a WAV audio file to identify whether "
-    "the audio is **Real or Fake** using Wav2Vec2."
+st.markdown(
+    '<div class="main-title">🎧 Deep Fake Audio Detection</div>',
+    unsafe_allow_html=True
 )
 
-st.markdown("---")
+st.markdown(
+    '<div class="subtitle">'
+    'Upload a WAV audio file to identify whether the audio is '
+    '<b>Real or Fake</b> using Wav2Vec2.'
+    '</div>',
+    unsafe_allow_html=True
+)
+
+st.divider()
+
 
 # --------------------------------------------------
-# MODEL LOADING
+# LOAD MODEL
 # --------------------------------------------------
 
 try:
 
-    with st.spinner("Loading Deepfake Detection Model..."):
+    with st.spinner("Loading Wav2Vec2 model..."):
 
-        model, processor = load_model_and_processor()
+        feature_extractor, model = load_model()
 
     st.success("Model loaded successfully!")
 
@@ -262,18 +270,16 @@ except Exception as e:
 
 
 # --------------------------------------------------
-# AUDIO FILE UPLOAD
+# FILE UPLOAD
 # --------------------------------------------------
 
 uploaded_file = st.file_uploader(
-    "Choose a WAV audio file",
+    "Upload WAV Audio",
     type=["wav"]
 )
 
 
 if uploaded_file is not None:
-
-    st.markdown("---")
 
     st.subheader("Uploaded Audio")
 
@@ -282,133 +288,91 @@ if uploaded_file is not None:
         format="audio/wav"
     )
 
-    # Save temporary audio file
-    with tempfile.NamedTemporaryFile(
-        delete=False,
-        suffix=".wav"
-    ) as temp_file:
-
-        temp_file.write(uploaded_file.getvalue())
-
-        temp_path = temp_file.name
-
     try:
 
-        # --------------------------------------------------
+        with st.spinner("Processing audio..."):
+
+            audio = process_audio(uploaded_file)
+
+        st.success("Audio processed successfully!")
+
+        st.subheader("Audio Analysis")
+
+        show_spectrogram(audio)
+
+        # ------------------------------------------
         # PREDICTION
-        # --------------------------------------------------
+        # ------------------------------------------
 
-        with st.spinner("Analyzing Audio..."):
+        with st.spinner("Detecting Fake or Real audio..."):
 
-            prediction, confidence, waveform = classify_audio(
-                temp_path,
-                model,
-                processor
+            prediction, confidence, probabilities = predict_audio(
+                audio,
+                feature_extractor,
+                model
             )
 
-        st.markdown("---")
+        st.subheader("Detection Result")
 
-        st.subheader("Prediction Result")
+        if prediction == "Fake":
 
-        col1, col2 = st.columns(2)
-
-        with col1:
-
-            if prediction == "Real":
-
-                st.success("Prediction: REAL AUDIO")
-
-            else:
-
-                st.error("Prediction: FAKE AUDIO")
-
-        with col2:
-
-            st.metric(
-                "Confidence Score",
-                f"{confidence:.2f}%"
+            st.markdown(
+                f'<div class="result-box fake">'
+                f'FAKE AUDIO DETECTED'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
-        # --------------------------------------------------
-        # SPECTROGRAM
-        # --------------------------------------------------
+        elif prediction == "Real":
 
-        st.markdown("---")
-
-        st.subheader("Audio Mel Spectrogram")
-
-        fig = generate_spectrogram(waveform)
-
-        st.pyplot(fig)
-
-        plt.close(fig)
-
-        # --------------------------------------------------
-        # MODEL PERFORMANCE
-        # --------------------------------------------------
-
-        st.markdown("---")
-
-        st.subheader("Model Performance")
-
-        st.metric(
-            "Reported Model Accuracy",
-            "88%"
-        )
-
-        st.caption(
-            "This is the previously reported training "
-            "performance, not a measurement of this uploaded file."
-        )
-
-        # --------------------------------------------------
-        # MODEL VISUALIZATION
-        # --------------------------------------------------
-
-        st.markdown("---")
-
-        st.subheader("Model Visualization")
-
-        image_path = "https://github.com/arshad-perampalli/Deepfake_Audio_Detection/blob/ac5094fcafbb1f378bd8c9a14b51a8c7d8dd9dc4/Screenshot%202025-06-28%20152344.png"
-
-        if os.path.exists(image_path):
-
-            st.image(
-                image_path,
-                caption="Model Performance Visualization",
-                use_container_width=True
+            st.markdown(
+                f'<div class="result-box real">'
+                f'REAL AUDIO DETECTED'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
         else:
 
-            st.info(
-                "Model visualization image is not available."
-            )
+            st.warning(f"Predicted class: {prediction}")
+
+        st.metric(
+            label="Prediction Confidence",
+            value=f"{confidence:.2f}%"
+        )
+
+        # ------------------------------------------
+        # CLASS PROBABILITIES
+        # ------------------------------------------
+
+        st.subheader("Prediction Probabilities")
+
+        probability_data = {
+            "Fake": float(probabilities[0]),
+            "Real": float(probabilities[1])
+        }
+
+        st.bar_chart(probability_data)
+
+        st.info(
+            "Note: The model analyzes only the first "
+            "one second of the uploaded audio, matching "
+            "the original preprocessing setup."
+        )
 
     except Exception as e:
 
         st.error(f"Audio processing failed: {e}")
-
-    finally:
-
-        if os.path.exists(temp_path):
-
-            os.remove(temp_path)
 
 
 # --------------------------------------------------
 # FOOTER
 # --------------------------------------------------
 
-st.markdown("---")
+st.divider()
 
 st.markdown(
-    """
-    <div style="text-align:center; color:gray;">
-        Deep Fake Audio Detection | Powered by Wav2Vec2
-        <br>
-        AI & Data Science Project
-    </div>
-    """,
+    "<center>Deep Fake Audio Detection | "
+    "Powered by Wav2Vec2 and PyTorch</center>",
     unsafe_allow_html=True
 )
