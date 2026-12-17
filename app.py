@@ -269,24 +269,42 @@ except Exception as e:
     st.stop()
 
 
+
 # --------------------------------------------------
-# FILE UPLOAD
+# AUDIO INPUT: UPLOAD OR RECORD
 # --------------------------------------------------
 
-uploaded_file = st.file_uploader(
-    "Upload WAV Audio",
-    type=["wav"]
+audio_option = st.radio(
+    "Choose Audio Input",
+    ["Upload Audio File", "Record Audio"],
+    horizontal=True
 )
 
+uploaded_file = None
+
+if audio_option == "Upload Audio File":
+
+    uploaded_file = st.file_uploader(
+        "Upload WAV Audio",
+        type=["wav"]
+    )
+
+else:
+
+    uploaded_file = st.audio_input(
+        "Click to record your voice"
+    )
+
+
+# --------------------------------------------------
+# AUDIO PROCESSING AND PREDICTION
+# --------------------------------------------------
 
 if uploaded_file is not None:
 
-    st.subheader("Uploaded Audio")
+    st.subheader("Audio Preview")
 
-    st.audio(
-        uploaded_file,
-        format="audio/wav"
-    )
+    st.audio(uploaded_file)
 
     try:
 
@@ -299,6 +317,48 @@ if uploaded_file is not None:
         st.subheader("Audio Analysis")
 
         show_spectrogram(audio)
+
+        with st.spinner("Detecting Fake or Real audio..."):
+
+            prediction, confidence, probabilities = predict_audio(
+                audio,
+                feature_extractor,
+                model
+            )
+
+        st.subheader("Detection Result")
+
+        if prediction == "Fake":
+
+            st.markdown(
+                '<div class="result-box fake">'
+                'FAKE AUDIO DETECTED'
+                '</div>',
+                unsafe_allow_html=True
+            )
+
+        elif prediction == "Real":
+
+            st.markdown(
+                '<div class="result-box real">'
+                'REAL AUDIO DETECTED'
+                '</div>',
+                unsafe_allow_html=True
+            )
+
+        else:
+
+            st.warning(f"Predicted class: {prediction}")
+
+        st.metric(
+            label="Prediction Confidence",
+            value=f"{confidence:.2f}%"
+        )
+
+    except Exception as e:
+
+        st.error(f"Audio processing failed: {e}")
+
 
         # ------------------------------------------
         # PREDICTION
