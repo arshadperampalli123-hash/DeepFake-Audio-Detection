@@ -341,24 +341,7 @@ if uploaded_file is not None:
             value=f"{confidence:.2f}%"
         )
 
-        # ------------------------------------------
-        # CLASS PROBABILITIES
-        # ------------------------------------------
-
-        st.subheader("Prediction Probabilities")
-
-        probability_data = {
-            "Fake": float(probabilities[0]),
-            "Real": float(probabilities[1])
-        }
-
-        st.bar_chart(probability_data)
-
-        st.info(
-            "Note: The model analyzes only the first "
-            "one second of the uploaded audio, matching "
-            "the original preprocessing setup."
-        )
+        
 
     except Exception as e:
 
