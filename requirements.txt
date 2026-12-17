@@ -1,5 +1,5 @@
 
-streamlit
+streamlit>=1.40.0
 numpy
 torch
 transformers>=5.0.0
